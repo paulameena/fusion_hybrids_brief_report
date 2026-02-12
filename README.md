@@ -24,4 +24,4 @@ This figure is objectively the most complicated to generate. This is a multi-ste
 
 ## Figure 2B and Table 1
 
-Run rna-seq-analysis-Fig2b_and-table.Rmd to generate Figure 2B and Table 1 of the manuscript. This code has file dependencies with rna_2_counts (1).csv, tx2_gene (1).csv, obs_ft (1).csv and f_list.csv, and relies on gencode annotations encoded in gencode.v47.chr_patch_hapl_scaff.annotation.gtf. Ensure your working directory is set to the folder holding all of these files (e.g. Figure 2B + Table 1 folder).
+Run rna-seq-analysis-Fig2b_and-table.Rmd to generate Figure 2B and Table 1 of the manuscript. This code has file dependencies with rna_2_counts (1).csv, tx2_gene (1).csv, obs_ft (1).csv and f_list.csv, and relies on gencode annotations encoded in gencode.v47.chr_patch_hapl_scaff.annotation.gtf. Ensure your working directory is set to the folder holding all of these files (e.g. Figure 2B + Table 1 folder).Due to github file size constraints, the gencode file has not been provided for you, so you will need to download it separately. 
