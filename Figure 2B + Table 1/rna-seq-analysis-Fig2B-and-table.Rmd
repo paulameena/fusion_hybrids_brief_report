@@ -1,0 +1,329 @@
+---
+title: "brief_rna_seq_scripts"
+author: "Paulameena Shultes"
+date: "2026-Feb-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(data.table)
+library(dplyr)
+library(limma)
+library(edgeR)
+library(tximport)
+library(biomaRt)
+library(DESeq2)
+library(org.Hs.eg.db)
+library(ggplot2)
+library(scales)
+library(viridis)
+library(ggdendro)
+library(gridExtra)
+library(tidyr)
+library(base)
+```
+
+##initial preprocessing and DGE analyses
+```{r, initial_processing_and_dge}
+# This block is used to clean, filter, normalize and run DGE analysis on the gene count data
+setwd("~/OneDrive - case.edu/Scott Lab/Fusion pre-print 2024/cleaned_figures&data_for_publication/Figure 2B + Table 1/") #update so your wd
+#read in counts, observation features, transcript reference, etc.
+count_mat <- read.csv("./rna_2_counts (1).csv")
+obs_ft <- read.csv("./obs_ft (1).csv")
+obs_ft <- subset(obs_ft, select = -c(X))
+rownames(count_mat) <- count_mat$X
+count_mat <- subset(count_mat, select = -c(X))
+f_list <- read.csv("./f_list.csv")
+tx2_gene <- read.csv("./tx2_gene (1).csv")
+tx2_gene <- subset(tx2_gene, select = -c(X))
+
+#grab protein coding, lncRNA, snoRNAs, and miRNAs only
+count_mat <- count_mat[which(rownames(count_mat) %in% tx2_gene$V1[which(tx2_gene$V3 %in% c("protein_coding", "lncRNA", "snRNA", "snoRNA", "miRNA"))]), ]
+
+#create design matrix based on observation features; fused then parental then resistant
+design_mat <- model.matrix(~ 0 + obs_ft$tag)
+
+#perform differential gene expression analysis and normalize using TMM method
+dge <- DGEList(counts = count_mat)
+dge <- dge[filterByExpr(dge, design = design_mat), ]
+dge <- calcNormFactors(dge, method = "TMM", logratioTrim = 0.15, sumTrim = 0.025)
+
+#estimate dispursion factors
+dge <- estimateGLMRobustDisp(dge, design = design_mat)
+#fit residuals
+fit_res <- glmQLFit(dge, design_mat) # switched to qlfit to be less permissive
+#Fit a quasi-likelihood negative binomial generalized log-linear model to count data
+test_res_all <- glmQLFTest(fit_res)
+test_res_all_tab <- topTags(test_res_all, n = Inf, adjust.method = "BY", sort.by = "none")$table # updated correction
+test_res_all_tab$symbol <- tx2_gene$V3[match(rownames(test_res_all_tab), table = tx2_gene$V1)] #make sure gene symbols are inherited properly
+
+#report test results using contrast -- compare resistant cells (1) to parental cells (-1) and omit fused cells from comparison (0)
+test_res <- glmQLFTest(fit_res, contrast = c(0, -1, 1))
+test_res_tab <- topTags(test_res, n = Inf, adjust.method = "fdr", sort.by = "none")$table
+test_res_tab$symbol <- tx2_gene$V3[match(rownames(test_res_tab), table = tx2_gene$V1)]
+#histogram of pvalues for reference/QC
+hist(test_res_tab$PValue)
+#plot log fold changes also for reference/QC
+plot(test_res_tab$logFC, -log10(test_res_tab$FDR))
+View(test_res_tab)
+```
+
+```{r, dge_cont}
+#create dataframes for all comparisons
+rvp_tab <- test_res_tab #original DGE contrast was resistant vs parental
+#fused vs parental
+fvp <- glmQLFTest(fit_res, contrast = c(1, -1, 0))
+fvp_tab <- topTags(fvp, n = Inf, adjust.method = "fdr", sort.by = "none")$table
+hist(fvp_tab$PValue)
+#fused vs resistant
+fvr <- glmQLFTest(fit_res, contrast = c(1, 0, -1))
+fvr_tab <- topTags(fvr, n = Inf, adjust.method = "fdr", sort.by = "none")$table
+hist(fvr_tab$PValue)
+
+# add gene names for clarity -- fused vs resistant
+temp <- rownames(fvr_tab)
+fvr_tab <- fvr_tab %>%
+  mutate(ensembl = sapply(strsplit(as.character(temp), "\\."), `[[`, 1))
+gene_annots <- AnnotationDbi::select(org.Hs.eg.db,
+  keys = fvr_tab$ensembl,
+  columns = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"
+)
+fvr_tab <- merge.data.frame(fvr_tab, gene_annots, by.x = "ensembl", by.y = "ENSEMBL")
+
+# add gene names for clarity -- fused vs parental
+temp <- rownames(fvp_tab)
+fvp_tab <- fvp_tab %>%
+  mutate(ensembl = sapply(strsplit(as.character(temp), "\\."), `[[`, 1))
+gene_annots <- AnnotationDbi::select(org.Hs.eg.db,
+  keys = fvp_tab$ensembl,
+  columns = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"
+)
+fvp_tab <- merge.data.frame(fvp_tab, gene_annots, by.x = "ensembl", by.y = "ENSEMBL")
+
+# add gene names for clarity -- resistant vs parental
+temp <- rownames(rvp_tab)
+rvp_tab <- rvp_tab %>%
+  mutate(ensembl = sapply(strsplit(as.character(temp), "\\."), `[[`, 1))
+gene_annots <- AnnotationDbi::select(org.Hs.eg.db,
+  keys = rvp_tab$ensembl,
+  columns = "SYMBOL", keytype = "ENSEMBL", multiVals = "first"
+)
+rvp_tab <- merge.data.frame(rvp_tab, gene_annots, by.x = "ensembl", by.y = "ENSEMBL")
+
+# set a boolean column for significance
+fvr_tab$significant <- ifelse(fvr_tab$PValue < .05, "Significant", NA)
+fvp_tab$significant <- ifelse(fvp_tab$PValue < .05, "Significant", NA)
+rvp_tab$significant <- ifelse(rvp_tab$PValue < .05, "Significant", NA)
+
+# get lists of sig genes
+fvr_tab_siggenes <- fvr_tab %>% filter(significant == "Significant")
+fvp_tab_siggenes <- fvp_tab %>% filter(significant == "Significant")
+rvp_tab_siggenes <- rvp_tab %>% filter(significant == "Significant")
+
+fvr_tab_siggenes
+fvp_tab_siggenes
+rvp_tab_siggenes
+
+#also filter by logFC to clean out low signal noise; cut-offs determined based on visual inspection of logFC volcanoes from above
+fvp_tab_filtered <- fvp_tab_siggenes[(fvp_tab_siggenes$logFC > 1.5) | (fvp_tab_siggenes$logFC < -1.5), ]
+rvp_tab_filtered <- rvp_tab_siggenes[rvp_tab_siggenes$logFC > 1.5 | rvp_tab_siggenes$logFC < -1.5, ]
+fvr_tab_filtered <- fvr_tab_siggenes[fvr_tab_siggenes$logFC > 1.5 | fvr_tab_siggenes$logFC < -1.5, ]
+
+```
+
+## get normalized genes from DGEobject
+```{r, heatmap of dge all, include=TRUE}
+
+# Retrieve normalized counts for all genes from DGEobject
+normalized_counts <- cpm(dge, normalized.lib.sizes = TRUE, log = TRUE) # q: should log-TRUE as well? I think yes
+
+#manual encoding of design matrix
+df_groups <- DataFrame(cols = colnames(normalized_counts), group = c("Parental", "Fused", "Fused", "Parental", "Resistant", "Fused", "Parental", "Resistant", "Resistant"))
+
+#rename columns and rows for clarity
+colnames(normalized_counts) <- c("Parental1", "Fused1", "Fused2", "Parental2", "Resistant1", "Fused3", "Parental3", "Resistant2", "Resistant3")
+
+temp = rownames(normalized_counts)
+
+temp = sapply(str_split(as.character(temp), "\\."), `[[`, 1)
+#print(temp)
+rownames(normalized_counts) = temp
+```
+
+## take top and bottom 50 genes from each of 3 DGE comparisons then create heatmap for just those
+
+```{r, heatmap of dge prep, include=TRUE}
+library(stringr)
+
+#note: original analysis was 100 genes each but heatmap was not interpretable with 200 rows
+fvp_top100 = fvp_tab_filtered %>% arrange(logFC) %>% slice_head(n=50)
+fvp_bottom100 =  fvp_tab_filtered %>% arrange(logFC) %>% slice_tail(n=50)
+fvp_heatmap_genes = rbind(fvp_top100, fvp_bottom100)
+
+fvr_top100 = fvr_tab_filtered %>% arrange(logFC) %>% slice_head(n=50)
+fvr_bottom100 =  fvr_tab_filtered %>% arrange(logFC) %>% slice_tail(n=50)
+fvr_heatmap_genes = rbind(fvr_top100, fvr_bottom100)
+
+rvp_top100 = rvp_tab_filtered %>% arrange(logFC) %>% slice_head(n=50)
+rvp_bottom100 =  rvp_tab_filtered %>% arrange(logFC) %>% slice_tail(n=50)
+rvp_heatmap_genes = rbind(rvp_top100, rvp_bottom100) %>% dplyr::select(-symbol)
+
+heatmap_genes_from_all_3 = rbind(rvp_heatmap_genes, fvr_heatmap_genes, fvp_heatmap_genes)
+
+heatmap_data_updated <- normalized_counts[rownames(normalized_counts) %in% heatmap_genes_from_all_3$ensembl, ]
+```
+
+```{r, update_annotations_using_gencode}
+#install.packages("R.utils")
+library(R.utils)
+
+#gunzip("gencode.v47.chr_patch_hapl_scaff.annotation.gtf.gz", remove = FALSE)
+library(rtracklayer)
+
+gtf_file <- "gencode.v47.chr_patch_hapl_scaff.annotation.gtf"
+gtf_data <- import(gtf_file, format = "gtf")
+gencode_df <- as.data.frame(gtf_data)
+
+```
+
+```{r, protein_coding_genes}
+#talked to arda and instead of splitting heatmap by Rna types, try and get annotations/symbol names for all ensembl IDs use gencode file
+gencode_df_selects = gencode_df %>% dplyr::select(gene_id, gene_type, gene_name) %>% base::unique() %>% filter(gene_type == "protein_coding") #arda recommendation for pre-print to make it more readable
+
+gencode_df_selects = gencode_df_selects %>% mutate(ensembl = sapply(strsplit(as.character(gencode_df_selects$gene_id), "\\."), `[[`, 1))
+
+heatmap_data_gencode = left_join(heatmap_data_updated, gencode_df_selects, by=join_by("ensembls" == "ensembl")) %>% tidyr::drop_na()
+
+#update June 2 2025 per Arda - remove ENSG named protein-coding genes for interpretability
+heatmap_data_gencode = heatmap_data_gencode %>% mutate(keep = !grepl("ENSG", heatmap_data_gencode$gene_name)) %>% filter(keep)
+
+rownames = heatmap_data_gencode$gene_name
+
+heatmap_data_gencode_filtered = heatmap_data_gencode %>% dplyr::select(-gene_type, -gene_id, -ensembls, -gene_name, -keep) 
+
+rownames(heatmap_data_gencode_filtered) = rownames
+
+#change so columns are grouped!
+
+# 1. Create an annotation data frame
+annotation <- data.frame(
+  Group = factor(gsub("[0-9]+", "", colnames(heatmap_data_gencode_filtered))) # Extract group name
+)
+rownames(annotation) <- colnames(data) # Match annotation to column names
+```
+
+```{r, update_annotations_using_gencode_cont_noncoding}
+
+gencode_df_selects_nc = gencode_df %>% dplyr::select(gene_id, gene_type, gene_name) %>% base::unique() %>% filter(gene_type != "protein_coding") #arda recommendation for pre-print to make it more readable
+
+gencode_df_selects_nc = gencode_df_selects_nc %>% mutate(ensembl = sapply(strsplit(as.character(gencode_df_selects_nc$gene_id), "\\."), `[[`, 1))
+
+heatmap_data_gencode_nc = left_join(heatmap_data_updated, gencode_df_selects_nc, by=join_by("ensembls" == "ensembl")) %>% tidyr::drop_na()
+
+rownames = heatmap_data_gencode_nc$gene_name
+
+heatmap_data_gencode_filtered_nc = heatmap_data_gencode_nc %>% dplyr::select(-gene_type, -gene_id, -ensembls, -gene_name)
+rownames(heatmap_data_gencode_filtered_nc) = rownames
+
+```
+
+```{r, heatmaps_and_centering_proteincoding, include=TRUE}
+# Mean-center the CPM values
+mean_centered_cpm <- sweep(heatmap_data_gencode_filtered, 1, rowMeans(heatmap_data_gencode_filtered), FUN = "-")
+
+png("heatmap-mean_centered_deg.png", width = 800, height = 1200) #used in paper -- figure 2
+pheatmap(mean_centered_cpm,
+     cluster_cols = TRUE,
+     treeheight_row = 20,
+     treeheight_col = 35,
+     show_rownames = TRUE,
+     show_colnames = TRUE,
+     border_color = NA,
+     scale = "row",
+     main = "Top Differentially Expressed Protein-Coding Genes",
+     legend = TRUE,
+     fontsize = 16)
+ dev.off()
+ 
+```
+
+##fgsea to enrich for specific gene sets AND hallmark sets -- for Table 1
+
+```{r redo_GSEA_with_fgsea_ensembls}
+
+#need to redo gsea with fgsea and GO BP pathways rather than just hallmarks
+library(msigdbr)
+library(fgsea)
+
+# Retrieve C5 gene sets
+c5_gene_sets <- msigdbr(species = "Homo sapiens", collection = "C5") #c5 is all gene ontology terms
+bp_gene_sets <- c5_gene_sets[c5_gene_sets$gs_subcollection == "GO:BP", ]
+
+#may be useful to do c6 as well so I'll grab those as well -- cancer gene sets
+c6_gene_sets <- msigdbr(species="Homo sapiens", collection="C6")
+
+#hallmark gene sets category is H
+H_gene_sets <- msigdbr(species="Homo sapiens", collection="H")
+
+#format for fgsea analysis
+bp_pathways_ensembls <- split(bp_gene_sets$db_ensembl_gene, c5_gene_sets$gs_name)
+c6_pathway_ensembls <- split(c6_gene_sets$db_ensembl_gene, c6_gene_sets$gs_name)
+H_pathway_ensembls <- split(H_gene_sets$db_ensembl_gene, H_gene_sets$gs_name)
+
+#run fgsea analysis on all 3 sets 
+fgsea_bp_fvp_e = fgsea(pathways = bp_pathways_ensembls, stats = rankedGenes_fvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_bp_fvr_e = fgsea(pathways = bp_pathways_ensembls, stats = rankedGenes_fvr, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_bp_rvp_e = fgsea(pathways = bp_pathways_ensembls, stats = rankedGenes_rvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+
+
+#run fgsea analysis on all 3 sets 
+fgsea_c6_fvp_e = fgsea(pathways = c6_pathway_ensembls, stats = rankedGenes_fvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_c6_fvr_e = fgsea(pathways = c6_pathway_ensembls, stats = rankedGenes_fvr, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_c6_rvp_e = fgsea(pathways = c6_pathway_ensembls, stats = rankedGenes_rvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+
+
+#run fgsea analysis on all 3 sets & filter by padj
+fgsea_H_fvp_e = fgsea(pathways = H_pathway_ensembls, stats = rankedGenes_fvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_H_fvr_e = fgsea(pathways = H_pathway_ensembls, stats = rankedGenes_fvr, minSize = 15, maxSize = 500) %>% arrange(padj)
+fgsea_H_rvp_e = fgsea(pathways = H_pathway_ensembls, stats = rankedGenes_rvp, minSize = 15, maxSize = 500) %>% arrange(padj)
+
+
+#intentionally left duplicates in; duplicates are secondary to version removal of ensembl_ids for clarity/matching with msigdbr sets
+
+```
+
+```{r, fgsea_hallmarks_filtered_by_padj}
+fgsea_H_rvp_e_sig = fgsea_H_rvp_e %>% filter(padj <= 0.05)
+
+fgsea_H_fvp_e_sig = fgsea_H_fvp_e %>% filter(padj <= 0.05)
+
+fgsea_H_fvr_e_sig = fgsea_H_fvr_e %>% filter(padj <= 0.05)
+
+```
+
+### fgsea enrichment table of enrichment scores for cancer hallmarks
+
+```{r, combined_gsea_H_heatmap}
+
+temp= c(fgsea_H_fvp_e_sig$pathway, fgsea_H_fvr_e_sig$pathway, fgsea_H_rvp_e_sig$pathway) %>% unique()
+
+fgsea_H1 = fgsea_H_fvp_e %>% filter(pathway %in% temp) %>% dplyr::select(pathway, NES) %>% mutate(fvp_NES = NES) %>% dplyr::select(-NES)
+
+fgsea_H2 = fgsea_H_fvr_e %>% filter(pathway %in% temp) %>% dplyr::select(pathway, NES) %>% mutate(fvr_NES = NES) %>% dplyr::select(-NES)
+
+fgsea_H3 = fgsea_H_rvp_e%>% filter(pathway %in% temp) %>% dplyr::select(pathway, NES) %>% mutate(rvp_NES = NES) %>% dplyr::select(-NES)
+
+fgsea_H_combined = data.frame(left_join(left_join(fgsea_H1, fgsea_H2, by = "pathway"), fgsea_H3, by = "pathway") )
+rownames(fgsea_H_combined) = fgsea_H_combined$pathway 
+fgsea_H_combined = fgsea_H_combined %>% dplyr::select(-pathway)
+fgsea_H_combined_rounded = round(fgsea_H_combined, 2) %>% mutate(pathway = rownames(fgsea_H_combined))
+
+more_annotation = H_gene_sets %>% dplyr::select(gs_name, gs_description) %>% unique()
+
+fgsea_H_combined_rounded = left_join(fgsea_H_combined_rounded, more_annotation, by=join_by("pathway" == "gs_name"))
+rownames(fgsea_H_combined_rounded) = fgsea_H_combined_rounded$pathway
+fgsea_H_combined_rounded = fgsea_H_combined_rounded %>% mutate(hallmark_description = gs_description)%>% dplyr::select(-pathway, -gs_description)
+fgsea_H_combined_rounded #Table 1, which was manually encoded in latex during manuscript drafting
+
+```
